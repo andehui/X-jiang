@@ -23,7 +23,7 @@ function setNavLink(el, targetEntry) {
   }
   el.classList.remove('disabled');
   el.setAttribute('href', `detail.html?id=${encodeURIComponent(targetEntry.id)}`);
-  if (titleSpan) titleSpan.textContent = (targetEntry.title || targetEntry.person || '无标题').slice(0, 30);
+  if (titleSpan) titleSpan.textContent = (targetEntry.title || '无标题').slice(0, 30);
 }
 
 function getLastBatchIds() {
@@ -44,15 +44,17 @@ function getDetailCache() {
 
 function saveDetailCache(cache) {
   try {
+    // 限制缓存大小，防止 localStorage 爆掉
     const keys = Object.keys(cache);
-    if (keys.length > 100) {
-      const keep = keys.slice(-70);
+    if (keys.length > 80) {
+      const keep = keys.slice(-60);
       const newCache = {};
       keep.forEach(k => (newCache[k] = cache[k]));
       cache = newCache;
     }
     localStorage.setItem('ylq_detail_cache', JSON.stringify(cache));
   } catch (e) {
+    // 空间不足就清空再试一次
     try {
       localStorage.removeItem('ylq_detail_cache');
       localStorage.setItem('ylq_detail_cache', JSON.stringify(cache));
@@ -148,6 +150,7 @@ function renderDetail(entry) {
   const prevEl = document.getElementById('prevPost');
   const nextEl = document.getElementById('nextPost');
 
+  // 去掉顶部标题
   if (titleEl) {
     titleEl.textContent = '';
     titleEl.style.display = 'none';
@@ -179,12 +182,13 @@ function renderDetail(entry) {
     ${publishHtml}
   `;
 
+  // 绑定翻译
   const translateBtn = container.querySelector('.translate-btn');
   if (translateBtn) {
     translateBtn.addEventListener('click', handleTranslateClick);
   }
 
-  // 上下篇（依赖列表页写的 batch）
+  // 上下篇
   const batchIds = getLastBatchIds();
   const cache = getDetailCache();
   const currentId = String(entry.id);
@@ -199,7 +203,7 @@ function renderDetail(entry) {
   setNavLink(prevEl, prevEntry);
   setNavLink(nextEl, nextEntry);
 
-  // 分享
+  // 分享按钮
   const shareBtn = document.getElementById('shareBtn');
   if (shareBtn && !shareBtn.dataset.bound) {
     shareBtn.dataset.bound = '1';
@@ -223,6 +227,57 @@ function renderDetail(entry) {
   }
 }
 
+function parseCSV(text) {
+  const cleanText = text.replace(/^\uFEFF/, '');
+  const records = [];
+  let row = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < cleanText.length; i++) {
+    const c = cleanText[i];
+    if (c === '"') {
+      if (inQuotes && cleanText[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (c === ',' && !inQuotes) {
+      row.push(current);
+      current = '';
+    } else if ((c === '\n' || c === '\r') && !inQuotes) {
+      if (c === '\r' && cleanText[i + 1] === '\n') i++;
+      row.push(current);
+      if (row.some(cell => cell.trim() !== '')) records.push(row);
+      row = [];
+      current = '';
+    } else {
+      current += c;
+    }
+  }
+
+  if (current || row.length) {
+    row.push(current);
+    if (row.some(c => c.trim())) records.push(row);
+  }
+
+  if (records.length < 2) return [];
+
+  const headers = records[0].map(h => h.trim());
+  return records
+    .slice(1)
+    .map(r => {
+      if (r.length < headers.length) return null;
+      const obj = {};
+      headers.forEach((h, idx) => (obj[h] = (r[idx] || '').trim()));
+      obj.sources = obj.sources ? obj.sources.split('|').map(s => s.trim()).filter(Boolean) : [];
+      obj.tags = obj.tags ? obj.tags.split('|').map(s => s.trim()).filter(Boolean) : [];
+      return obj;
+    })
+    .filter(Boolean);
+}
+
 async function loadDetail() {
   const params = new URLSearchParams(window.location.search);
   const id = params.get('id');
@@ -234,7 +289,7 @@ async function loadDetail() {
     return;
   }
 
-  // 1. 优先读缓存
+  // 1. 优先读缓存（秒开）
   const cache = getDetailCache();
   if (cache[id]) {
     renderDetail(cache[id]);
@@ -244,15 +299,38 @@ async function loadDetail() {
   if (titleEl) titleEl.textContent = '加载中...';
   container.innerHTML = '<div class="no-results">正在加载...</div>';
 
-  try {
-    // 关键：只请求单个小文件
-    const res = await fetch(`data/${encodeURIComponent(id)}.json`);
-    
-    if (!res.ok) {
-      throw new Error(res.status === 404 ? '未找到该条目' : '网络请求失败');
+  // 2. 设置超时提示
+  let timeoutId = setTimeout(() => {
+    if (container.innerHTML.includes('正在加载')) {
+      container.innerHTML = `
+        <div class="no-results">
+          加载时间较长，请稍候...<br>
+          <small style="color:#888;margin-top:8px;display:block;">数据文件较大，网络较慢时会需要一些时间</small>
+        </div>
+      `;
     }
+  }, 3500);
 
-    const entry = await res.json();
+  try {
+    const controller = new AbortController();
+    const fetchTimeout = setTimeout(() => controller.abort(), 15000); // 最多等15秒
+
+    const res = await fetch('data.csv', { signal: controller.signal });
+    clearTimeout(fetchTimeout);
+
+    if (!res.ok) throw new Error('网络请求失败');
+
+    const text = await res.text();
+    const entries = parseCSV(text);
+    const entry = entries.find(e => String(e.id) === String(id));
+
+    clearTimeout(timeoutId);
+
+    if (!entry) {
+      container.innerHTML = '<div class="no-results">未找到该条目</div>';
+      if (titleEl) titleEl.textContent = '未找到';
+      return;
+    }
 
     // 写入缓存
     cache[String(entry.id)] = entry;
@@ -260,24 +338,35 @@ async function loadDetail() {
 
     renderDetail(entry);
   } catch (e) {
+    clearTimeout(timeoutId);
     console.error(e);
-    container.innerHTML = `
-      <div class="no-results">
-        ${escapeHtml(e.message || '加载失败')}<br>
-        <small style="color:#888;margin-top:8px;display:block;">请检查网络后刷新重试</small>
-      </div>
-    `;
-    if (titleEl) titleEl.textContent = '加载失败';
+
+    if (e.name === 'AbortError') {
+      container.innerHTML = `
+        <div class="no-results">
+          加载超时<br>
+          <small style="color:#888;margin-top:8px;display:block;">请检查网络后刷新重试</small>
+        </div>
+      `;
+    } else {
+      container.innerHTML = `
+        <div class="no-results">
+          加载失败，请检查网络<br>
+          <small style="color:#888;margin-top:8px;display:block;">${escapeHtml(e.message || '')}</small>
+        </div>
+      `;
+    }
   }
 }
 
 // 启动
 loadDetail();
 
-// 侧边栏吸顶
+// 侧边栏吸顶逻辑
 function updateStickyRails() {
   const rails = document.querySelectorAll('.left-rail, .right-rail');
   const vh = window.innerHeight;
+
   rails.forEach(rail => {
     const h = rail.offsetHeight;
     rail.style.top = h > vh ? `${vh - h}px` : '0px';
